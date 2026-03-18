@@ -1,0 +1,44 @@
+# Generated artifacts
+models/*
+predictions/*
+eval_results/*
+tensorboard_log/*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+.venv
+env/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data symlinks (point to external paths)
+data/
+database/
+
+# Large files
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.h5
