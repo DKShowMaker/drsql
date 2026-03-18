@@ -274,6 +274,7 @@ def _test(opt):
         batch_inputs = [data[0] for data in batch]
         batch_db_ids = [data[1] for data in batch]
         batch_tc_original = [data[2] for data in batch]
+        batch_align_scores = [data[3] for data in batch]
 
         tokenized_inputs = tokenizer(
             batch_inputs, 
@@ -301,23 +302,26 @@ def _test(opt):
 
             model_outputs = model_outputs.view(len(batch_inputs), opt.num_return_sequences, model_outputs.shape[1])
             if opt.target_type == "sql":
+                # Plain SQL decoding does not use alignment-based slot filling;
+                # schema item correction is only wired for NatSQL via fix_fatal_errors_in_natsql.
                 predict_sqls += decode_sqls(
-                    opt.db_path, 
-                    model_outputs, 
-                    batch_db_ids, 
-                    batch_inputs, 
-                    tokenizer, 
+                    opt.db_path,
+                    model_outputs,
+                    batch_db_ids,
+                    batch_inputs,
+                    tokenizer,
                     batch_tc_original
                 )
             elif opt.target_type == "natsql":
                 predict_sqls += decode_natsqls(
-                    opt.db_path, 
-                    model_outputs, 
-                    batch_db_ids, 
-                    batch_inputs, 
-                    tokenizer, 
-                    batch_tc_original, 
-                    table_dict
+                    opt.db_path,
+                    model_outputs,
+                    batch_db_ids,
+                    batch_inputs,
+                    tokenizer,
+                    batch_tc_original,
+                    table_dict,
+                    batch_align_scores=batch_align_scores
                 )
             else:
                 raise ValueError()

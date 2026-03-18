@@ -228,11 +228,13 @@ def generate_eval_ranked_dataset(opt):
                 column_coverage_state_list.append(lista_contains_listb(topk_column_ids, used_column_ids))
 
         # record top-k1 tables and top-k2 columns for each table
+        topk_column_ids_per_table = {}
         for table_id in topk_table_ids:
             new_table_info = dict()
             new_table_info["table_name_original"] = data["db_schema"][table_id]["table_name_original"]
             column_pred_probs = list(map(lambda x:round(x,2), data["column_pred_probs"][table_id]))
             topk_column_ids = np.argsort(-np.array(column_pred_probs), kind="stable")[:opt.topk_column_num].tolist()
+            topk_column_ids_per_table[table_id] = topk_column_ids
             
             new_table_info["column_names_original"] = [data["db_schema"][table_id]["column_names_original"][column_id] for column_id in topk_column_ids]
             new_table_info["db_contents"] = [data["db_schema"][table_id]["db_contents"][column_id] for column_id in topk_column_ids]
@@ -264,9 +266,30 @@ def generate_eval_ranked_dataset(opt):
                 "tc_original": tc_original
             }
 
-        # Include alignment scores if available
+        # Include alignment scores if available, keyed by tc_original strings
         if align_data is not None and data_id < len(align_data):
-            output_entry["align_scores"] = align_data[data_id]
+            align_entry = align_data[data_id]
+            col_align = align_entry.get("column_align", [])
+            tab_align = align_entry.get("table_align", [])
+
+            tc_align_scores = {}
+            for table_id in topk_table_ids:
+                table_name = data["db_schema"][table_id]["table_name_original"]
+                if table_id < len(tab_align):
+                    tc_align_scores[table_name + ".*"] = tab_align[table_id]
+
+                flat_col_offset = sum(
+                    len(data["db_schema"][tid]["column_names_original"])
+                    for tid in range(table_id)
+                )
+
+                for col_id in topk_column_ids_per_table[table_id]:
+                    col_name = data["db_schema"][table_id]["column_names_original"][col_id]
+                    flat_id = flat_col_offset + col_id
+                    if flat_id < len(col_align):
+                        tc_align_scores[table_name + "." + col_name] = col_align[flat_id]
+
+            output_entry["align_scores"] = tc_align_scores
 
         output_dataset.append(output_entry)
     

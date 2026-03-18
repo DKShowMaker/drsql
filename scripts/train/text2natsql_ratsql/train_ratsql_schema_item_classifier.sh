@@ -25,4 +25,7 @@ python -u ratsql_schema_item_classifier.py \
     --num_rat_heads 8 \
     --use_fp16 \
     --gradient_checkpointing \
+    --coverage_weight 0.5 \
+    --topk_table_num 6 \
+    --topk_column_num 8 \
     --mode "train"

@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import numpy as np
 
 from difflib import SequenceMatcher
 from NatSQL.natsql_utils import natsql_to_sql
@@ -24,20 +23,23 @@ def find_best_by_alignment(source_sequence, candidate_sequences, align_scores):
     """
     Use alignment attention scores to pick the best candidate.
     align_scores: dict mapping candidate_name -> float attention score.
-    Falls back to string similarity if alignment data is empty or missing.
+    Falls back to string similarity if alignment data is empty or no candidate has a score.
     """
     if align_scores is None or len(align_scores) == 0:
         return find_most_similar_sequence(source_sequence, candidate_sequences)
 
     best_score = -1.0
     best_candidate = ""
+    has_any_match = False
     for candidate in candidate_sequences:
-        score = align_scores.get(candidate, 0.0)
-        if score > best_score:
-            best_score = score
-            best_candidate = candidate
-    # Fall back to string similarity if no alignment scores matched
-    if best_candidate == "":
+        if candidate in align_scores:
+            has_any_match = True
+            score = align_scores[candidate]
+            if score > best_score:
+                best_score = score
+                best_candidate = candidate
+    # Fall back to string similarity if no candidate had an alignment score
+    if not has_any_match:
         return find_most_similar_sequence(source_sequence, candidate_sequences)
     return best_candidate
 
@@ -178,7 +180,8 @@ def decode_natsqls(
     batch_inputs,
     tokenizer,
     batch_tc_original,
-    table_dict
+    table_dict,
+    batch_align_scores=None
 ):
     batch_size = generator_outputs.shape[0]
     num_return_sequences = generator_outputs.shape[1]
@@ -201,7 +204,8 @@ def decode_natsqls(
             pred_natsql = pred_natsql.replace("='", "= '").replace("!=", " !=").replace(",", " ,")
             old_pred_natsql = pred_natsql
             # if the predicted natsql has some fatal errors, try to correct it
-            pred_natsql = fix_fatal_errors_in_natsql(pred_natsql, batch_tc_original[batch_id])
+            align_scores = batch_align_scores[batch_id] if batch_align_scores is not None else None
+            pred_natsql = fix_fatal_errors_in_natsql(pred_natsql, batch_tc_original[batch_id], align_scores=align_scores)
             if old_pred_natsql != pred_natsql:
                 print("Before fix:", old_pred_natsql)
                 print("After fix:", pred_natsql)

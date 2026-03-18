@@ -7,10 +7,12 @@ Mirrors schema_item_classifier.py but uses RATSQLSchemaRanker with:
 """
 
 import os
+import re
 import json
 import torch
 import transformers
 import argparse
+import numpy as np
 import torch.optim as optim
 
 from tqdm import tqdm
@@ -25,6 +27,51 @@ from utils.ratsql_preprocess import build_rat_desc
 from transformers.trainer_utils import set_seed
 from torch.utils.tensorboard import SummaryWriter
 from utils.load_dataset import ColumnAndTableClassifierDataset
+
+
+def tokenize_question(question):
+    """Punctuation-aware tokenization for schema linking."""
+    tokens = []
+    for word in question.split():
+        sub_tokens = re.findall(r"\w+(?:'\w+)*|[^\w\s]", word)
+        tokens.extend(sub_tokens)
+    return tokens
+
+
+def compute_topk_coverage(
+    table_pred_probs_list, column_pred_probs_list,
+    table_labels_list, column_labels_list,
+    topk_table_num, topk_column_num
+):
+    """Compute top-k table and column coverage over dev examples."""
+    table_hits = 0
+    col_hits = 0
+    col_total = 0
+    for ex_id in range(len(table_pred_probs_list)):
+        t_probs = table_pred_probs_list[ex_id]
+        t_labels = table_labels_list[ex_id]
+        topk_tids = np.argsort(-np.array(t_probs), kind="stable")[:topk_table_num].tolist()
+        used_tids = [i for i, l in enumerate(t_labels) if l == 1]
+        if all(t in topk_tids for t in used_tids):
+            table_hits += 1
+
+        c_probs_per_table = column_pred_probs_list[ex_id]
+        c_labels_per_table = column_labels_list[ex_id]
+        for tid in range(len(c_labels_per_table)):
+            used_cids = [i for i, l in enumerate(c_labels_per_table[tid]) if l == 1]
+            if len(used_cids) == 0:
+                continue
+            col_total += 1
+            if tid < len(c_probs_per_table):
+                c_probs = c_probs_per_table[tid]
+                topk_cids = np.argsort(-np.array(c_probs), kind="stable")[:topk_column_num].tolist()
+                if all(c in topk_cids for c in used_cids):
+                    col_hits += 1
+
+    num_examples = len(table_pred_probs_list)
+    table_cov = table_hits / num_examples if num_examples > 0 else 0
+    column_cov = col_hits / col_total if col_total > 0 else 0
+    return table_cov, column_cov
 
 
 def parse_option():
@@ -61,6 +108,14 @@ def parse_option():
     parser.add_argument('--num_rat_heads', type=int, default=8)
     parser.add_argument('--use_fp16', action='store_true')
     parser.add_argument('--gradient_checkpointing', action='store_true')
+    parser.add_argument('--topk_table_num', type=int, default=4,
+                        help='top-k tables for coverage metric during training.')
+    parser.add_argument('--topk_column_num', type=int, default=5,
+                        help='top-k columns for coverage metric during training.')
+    parser.add_argument('--coverage_weight', type=float, default=0.0,
+                        help='weight for coverage in checkpoint score (0=AUC only).')
+    parser.add_argument('--align_output_path', type=str, default=None,
+                        help='path to save alignment scores JSON (eval/test mode).')
 
     opt = parser.parse_args()
     return opt
@@ -179,7 +234,7 @@ def prepare_batch_inputs_and_labels(batch, tokenizer):
     # Build RAT-SQL desc dicts
     batch_desc = []
     for batch_id in range(batch_size):
-        question_tokens = batch_questions[batch_id].split()
+        question_tokens = tokenize_question(batch_questions[batch_id])
         desc, _, _ = build_rat_desc(batch_raw_data[batch_id], question_tokens)
         batch_desc.append(desc)
 
@@ -312,6 +367,9 @@ def _train(opt):
 
                 table_labels_for_auc, column_labels_for_auc = [], []
                 table_pred_probs_for_auc, column_pred_probs_for_auc = [], []
+                # Per-example structured probs/labels for coverage metric
+                cov_table_probs, cov_column_probs = [], []
+                cov_table_labels, cov_column_labels = [], []
 
                 for dev_batch in dev_dataloder:
                     encoder_input_ids, encoder_input_attention_mask, \
@@ -331,25 +389,54 @@ def _train(opt):
                         table_pred_probs = torch.nn.functional.softmax(table_logits, dim=1)
                         table_pred_probs_for_auc.extend(table_pred_probs[:, 1].cpu().tolist())
                         table_labels_for_auc.extend(batch_table_labels[batch_id].cpu().tolist())
+                        cov_table_probs.append(table_pred_probs[:, 1].cpu().tolist())
+                        cov_table_labels.append(batch_table_labels[batch_id].cpu().tolist())
 
                     for batch_id, column_logits in enumerate(model_outputs["batch_column_info_cls_logits"]):
                         column_pred_probs = torch.nn.functional.softmax(column_logits, dim=1)
                         column_pred_probs_for_auc.extend(column_pred_probs[:, 1].cpu().tolist())
                         column_labels_for_auc.extend(batch_column_labels[batch_id].cpu().tolist())
+                        # Split column probs and labels by table (using truncated counts)
+                        cnet = batch_column_number_in_each_table[batch_id]
+                        flat_probs = column_pred_probs[:, 1].cpu().tolist()
+                        flat_labels = batch_column_labels[batch_id].cpu().tolist()
+                        offset = 0
+                        per_table_probs = []
+                        per_table_labels = []
+                        for cnt in cnet:
+                            per_table_probs.append(flat_probs[offset:offset + cnt])
+                            per_table_labels.append(flat_labels[offset:offset + cnt])
+                            offset += cnt
+                        cov_column_probs.append(per_table_probs)
+                        cov_column_labels.append(per_table_labels)
 
                 table_auc = auc_metric(table_labels_for_auc, table_pred_probs_for_auc)
                 column_auc = auc_metric(column_labels_for_auc, column_pred_probs_for_auc)
                 print("table AUC:", table_auc)
                 print("column AUC:", column_auc)
 
+                table_cov, column_cov = compute_topk_coverage(
+                    cov_table_probs, cov_column_probs,
+                    cov_table_labels, cov_column_labels,
+                    opt.topk_table_num, opt.topk_column_num)
+                print(f"table top-{opt.topk_table_num} coverage: {table_cov:.4f}")
+                print(f"column top-{opt.topk_column_num} coverage: {column_cov:.4f}")
+
                 if writer is not None:
                     writer.add_scalar('table AUC', table_auc, train_step / num_checkpoint_steps)
                     writer.add_scalar('column AUC', column_auc, train_step / num_checkpoint_steps)
+                    writer.add_scalar('table coverage', table_cov, train_step / num_checkpoint_steps)
+                    writer.add_scalar('column coverage', column_cov, train_step / num_checkpoint_steps)
 
                 total_auc_score = table_auc + column_auc
+                coverage_score = table_cov + column_cov
+                combined_score = (1 - opt.coverage_weight) * total_auc_score + \
+                    opt.coverage_weight * coverage_score
                 print("total auc:", total_auc_score)
-                if total_auc_score >= best_score:
-                    best_score = total_auc_score
+                print("coverage score:", coverage_score)
+                print("combined score:", combined_score)
+                if combined_score >= best_score:
+                    best_score = combined_score
                     os.makedirs(opt.save_path, exist_ok=True)
                     torch.save(model.state_dict(), opt.save_path + "/dense_classifier.pt")
                     model.plm_encoder.config.save_pretrained(save_directory=opt.save_path)
@@ -397,6 +484,7 @@ def _test(opt):
     table_labels_for_auc, column_labels_for_auc = [], []
     table_pred_probs_for_auc, column_pred_probs_for_auc = [], []
     returned_table_pred_probs, returned_column_pred_probs = [], []
+    returned_align_data = []
 
     for batch in tqdm(dataloder):
         encoder_input_ids, encoder_input_attention_mask, \
@@ -428,6 +516,19 @@ def _test(opt):
             column_pred_probs_for_auc.extend(column_pred_probs[:, 1].cpu().tolist())
             column_labels_for_auc.extend(batch_column_labels[batch_id].cpu().tolist())
 
+        # Extract alignment matrices for downstream slot filling
+        if opt.align_output_path is not None:
+            for batch_id in range(len(batch)):
+                m2c = model_outputs["batch_m2c_align_mats"][batch_id]
+                m2t = model_outputs["batch_m2t_align_mats"][batch_id]
+                q_len = len(batch_aligned_question_ids[batch_id])
+                q_to_c = m2c[:q_len, :].sum(dim=0).cpu().tolist()
+                q_to_t = m2t[:q_len, :].sum(dim=0).cpu().tolist()
+                returned_align_data.append({
+                    "column_align": q_to_c,
+                    "table_align": q_to_t
+                })
+
     if opt.mode == "eval":
         table_auc = auc_metric(table_labels_for_auc, table_pred_probs_for_auc)
         column_auc = auc_metric(column_labels_for_auc, column_pred_probs_for_auc)
@@ -435,14 +536,14 @@ def _test(opt):
         print("column auc:", column_auc)
         print("total auc:", table_auc + column_auc)
 
-    return returned_table_pred_probs, returned_column_pred_probs
+    return returned_table_pred_probs, returned_column_pred_probs, returned_align_data
 
 if __name__ == "__main__":
     opt = parse_option()
     if opt.mode == "train":
         _train(opt)
     elif opt.mode in ["eval", "test"]:
-        total_table_pred_probs, total_column_pred_probs = _test(opt)
+        total_table_pred_probs, total_column_pred_probs, total_align_data = _test(opt)
 
         with open(opt.dev_filepath, "r") as f:
             dataset = json.load(f)
@@ -495,7 +596,7 @@ if __name__ == "__main__":
                 f.write(json.dumps(truncated_dataset, indent=2, ensure_ascii=False))
 
             opt.dev_filepath = "./data/preprocessed_data/truncated_dataset.json"
-            total_table_pred_probs, total_column_pred_probs = _test(opt)
+            total_table_pred_probs, total_column_pred_probs, trunc_align_data = _test(opt)
 
             for data_id, data in enumerate(truncated_dataset):
                 table_num = len(data["table_labels"])
@@ -524,6 +625,36 @@ if __name__ == "__main__":
                     dataset[truncated_data_id]["table_pred_probs"][truncated_table_id] = table_pred_probs[idx]
                     dataset[truncated_data_id]["column_pred_probs"][truncated_table_id] = column_pred_probs[idx]
 
+                # Merge rerun alignment scores into the original alignment entry
+                if opt.align_output_path is not None and data_id < len(trunc_align_data):
+                    orig_align = total_align_data[truncated_data_id]
+                    rerun_align = trunc_align_data[data_id]
+                    # The rerun processes only the truncated tables; map their
+                    # alignment scores back to the original flat positions.
+                    rerun_tab = rerun_align.get("table_align", [])
+                    rerun_col = rerun_align.get("column_align", [])
+                    for idx, tid in enumerate(truncated_table_ids):
+                        if idx < len(rerun_tab):
+                            # Extend table_align if the original was shorter
+                            while tid >= len(orig_align["table_align"]):
+                                orig_align["table_align"].append(0.0)
+                            orig_align["table_align"][tid] = rerun_tab[idx]
+                    # Map rerun column scores back to original flat column offsets
+                    rerun_col_offset = 0
+                    for idx, tid in enumerate(truncated_table_ids):
+                        num_cols = len(data["column_labels"][idx])
+                        orig_col_offset = sum(
+                            len(dataset[truncated_data_id]["column_labels"][t])
+                            for t in range(tid)
+                        )
+                        for c in range(num_cols):
+                            if rerun_col_offset + c < len(rerun_col):
+                                flat_id = orig_col_offset + c
+                                while flat_id >= len(orig_align["column_align"]):
+                                    orig_align["column_align"].append(0.0)
+                                orig_align["column_align"][flat_id] = rerun_col[rerun_col_offset + c]
+                        rerun_col_offset += num_cols
+
             truncated_data_info = []
             for data_id, data in enumerate(dataset):
                 table_num = len(data["table_labels"])
@@ -540,3 +671,9 @@ if __name__ == "__main__":
 
         with open(opt.output_filepath, "w") as f:
             f.write(json.dumps(dataset, indent=2, ensure_ascii=False))
+
+        # Save alignment data if requested (includes merged scores from
+        # truncation reruns for long-schema examples)
+        if opt.align_output_path is not None and len(total_align_data) > 0:
+            with open(opt.align_output_path, "w") as f:
+                json.dump(total_align_data, f)

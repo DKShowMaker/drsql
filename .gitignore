@@ -42,3 +42,7 @@ database/
 *.safetensors
 *.ckpt
 *.h5
+CLAUDE.md
+AGENTS.md
+data
+database

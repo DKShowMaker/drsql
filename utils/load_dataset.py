@@ -123,14 +123,16 @@ class Text2SQLDataset(Dataset):
         self.output_sequences: list[str] = []
         self.db_ids: list[str] = []
         self.all_tc_original: list[list[str]] = []
+        self.all_align_scores: list = []
 
         with open(dir_, 'r', encoding = 'utf-8') as f:
             dataset = json.load(f)
-        
+
         for data in dataset:
             self.input_sequences.append(data["input_sequence"])
             self.db_ids.append(data["db_id"])
             self.all_tc_original.append(data["tc_original"])
+            self.all_align_scores.append(data.get("align_scores", None))
 
             if self.mode == "train":
                 self.output_sequences.append(data["output_sequence"])
@@ -146,4 +148,4 @@ class Text2SQLDataset(Dataset):
         if self.mode == "train":
             return self.input_sequences[index], self.output_sequences[index], self.db_ids[index], self.all_tc_original[index]
         elif self.mode in ['eval', "test"]:
-            return self.input_sequences[index], self.db_ids[index], self.all_tc_original[index]
+            return self.input_sequences[index], self.db_ids[index], self.all_tc_original[index], self.all_align_scores[index]

@@ -76,6 +76,7 @@ python ratsql_schema_item_classifier.py \
     --save_path "./models/text2natsql_ratsql_schema_item_classifier" \
     --dev_filepath "./data/preprocessed_data/preprocessed_test_natsql_ratsql.json" \
     --output_filepath "./data/preprocessed_data/test_with_probs_natsql_ratsql.json" \
+    --align_output_path "./data/preprocessed_data/test_align_scores_natsql_ratsql.json" \
     --use_contents \
     --add_fk_info \
     --num_rat_layers 8 \
@@ -86,12 +87,13 @@ python ratsql_schema_item_classifier.py \
 python text2sql_data_generator.py \
     --input_dataset_path "./data/preprocessed_data/test_with_probs_natsql_ratsql.json" \
     --output_dataset_path "./data/preprocessed_data/resdsql_test_natsql_ratsql.json" \
-    --topk_table_num 4 \
-    --topk_column_num 5 \
+    --topk_table_num 6 \
+    --topk_column_num 8 \
     --mode "test" \
     --use_contents \
     --output_skeleton \
-    --target_type "natsql"
+    --target_type "natsql" \
+    --align_data_path "./data/preprocessed_data/test_align_scores_natsql_ratsql.json"
 
 # inference using the best text2natsql ckpt
 python text2sql.py \
